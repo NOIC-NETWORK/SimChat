@@ -318,6 +318,11 @@ class AgentLoop:
         except Exception as e:
             print(f"[Agent] 写入记忆失败（不影响任务返回）: {e}")
 
+    def _save_failure(self, error):
+        """失败回合也落盘：用户任务 + 错误回复，避免刷新后本轮对话消失。"""
+        message = (self.run_ctx or {}).get('message') or ''
+        self._save_memory(message, '⚠ 模型调用失败：%s' % (error or '未知错误'))
+
     def _build_base_prompt(self, message, history, session_id):
         try:
             base = self.backend.build_prompt(message, history=history, session_id=session_id)
@@ -392,8 +397,9 @@ class AgentLoop:
         sid = session_id or (self.run_ctx or {}).get('session_id')
 
         if not self.backend.available():
-            emit({'event': 'error', 'message': self.backend.unavailable_message(),
-                  'session_id': sid})
+            unavailable = self.backend.unavailable_message()
+            emit({'event': 'error', 'message': unavailable, 'session_id': sid})
+            self._save_failure(unavailable)
             return None
 
         safety = self._check_safety(message)
@@ -419,31 +425,39 @@ class AgentLoop:
             '\n规划完就停下，下一轮再开始执行。不要输出任何 /$TOOL: 指令！'
             '\n如果这个任务完全不需要工具（比如只是简单问候或闲聊），直接说"无需工具：你的答复内容"然后停止。'
         )
-        plan_output = self.backend.generate(plan_prompt, system_msg=system_prompt or None)
-        plan_thought, _ignored_calls = parse_tool_calls(plan_output)
-        plan_steps = extract_plan_items(plan_thought)
+        try:
+            plan_output = self.backend.generate(plan_prompt, system_msg=system_prompt or None)
+            plan_thought, _ignored_calls = parse_tool_calls(plan_output)
+            plan_steps = extract_plan_items(plan_thought)
 
-        # Bug fix 2: "无需工具" escape hatch —— 没 checklist 且模型没打算调工具，直接当 final 返回
-        if not plan_steps and not _ignored_calls:
-            no_tools_match = re.match(r'无需工具[：:]\s*(.+)', plan_thought, re.DOTALL)
-            direct_answer = no_tools_match.group(1).strip() if no_tools_match else plan_thought.strip()
-            if direct_answer and len(direct_answer) > 5:
-                emit({'event': 'final', 'content': direct_answer, 'session_id': sid})
-                self._save_memory(message, direct_answer)
-                return None
+            # Bug fix 2: "无需工具" escape hatch —— 没 checklist 且模型没打算调工具，直接当 final 返回
+            if not plan_steps and not _ignored_calls:
+                no_tools_match = re.match(r'无需工具[：:]\s*(.+)', plan_thought, re.DOTALL)
+                direct_answer = no_tools_match.group(1).strip() if no_tools_match else plan_thought.strip()
+                if direct_answer and len(direct_answer) > 5:
+                    emit({'event': 'final', 'content': direct_answer, 'session_id': sid})
+                    self._save_memory(message, direct_answer)
+                    return None
 
-        if plan_steps:
-            self._plan_steps = plan_steps   # 存到实例，挂起时进 pending_state
-            self._plan_done = 0
-            emit({'event': 'plan', 'turn': 0, 'steps': plan_steps,
-                  'raw': plan_thought[:500]})
-        else:
-            # 没解析到 checklist，也把原始思考发给前端展示
-            emit({'event': 'thought', 'turn': 0, 'content': plan_thought[:500] or '规划中…'})
-        # 把 turn-0 的思考注入 transcript，后续轮次模型能看到自己的规划
-        transcript.append(f"- [规划阶段] {plan_thought[:300]}")
-        # ------- 计划完毕，进入正常 ReAct 循环 -------
-        return self._run_turns(1, base_prompt, protocol, system_prompt, transcript, emit)
+            if plan_steps:
+                self._plan_steps = plan_steps   # 存到实例，挂起时进 pending_state
+                self._plan_done = 0
+                emit({'event': 'plan', 'turn': 0, 'steps': plan_steps,
+                      'raw': plan_thought[:500]})
+            else:
+                # 没解析到 checklist，也把原始思考发给前端展示
+                emit({'event': 'thought', 'turn': 0, 'content': plan_thought[:500] or '规划中…'})
+            # 把 turn-0 的思考注入 transcript，后续轮次模型能看到自己的规划
+            transcript.append(f"- [规划阶段] {plan_thought[:300]}")
+            # ------- 计划完毕，进入正常 ReAct 循环 -------
+            return self._run_turns(1, base_prompt, protocol, system_prompt, transcript, emit)
+        except Exception as error:
+            # 失败回合也落盘（用户消息 + 错误回复），并让前端看到明确的错误事件
+            print(f"[Agent] 运行失败: {error}")
+            self._save_failure(error)
+            emit({'event': 'error', 'message': '⚠ 模型调用失败：%s' % error,
+                  'session_id': sid})
+            return None
 
     def resume(self, state, decision, edits, system_prompt, emit=None):
         """审批恢复入口。返回新的挂起态（dict）或 None（已终结）。"""
@@ -481,22 +495,30 @@ class AgentLoop:
             if self._plan_done > 0:
                 emit({'event': 'plan_progress', 'done_count': self._plan_done})
 
-        base_prompt = self._build_base_prompt(message, history, session_id)
-        protocol = build_tool_protocol_section(mode=self.mode, allowed=self.equipped)
+        try:
+            base_prompt = self._build_base_prompt(message, history, session_id)
+            protocol = build_tool_protocol_section(mode=self.mode, allowed=self.equipped)
 
-        # 1) 裁决挂起的调用（执行或拒绝），结果并入 transcript
-        self._resolve_pending(pending, decision, edits, transcript, emit)
+            # 1) 裁决挂起的调用（执行或拒绝），结果并入 transcript
+            self._resolve_pending(pending, decision, edits, transcript, emit)
 
-        # 2) 处理同轮剩余调用（可能再次挂起）
-        remaining = pending.get('remaining_calls') or []
-        if remaining:
-            suspended = self._process_turn_calls(remaining, pending.get('turn', 1), transcript, emit)
-            if suspended is not None:
-                return suspended
+            # 2) 处理同轮剩余调用（可能再次挂起）
+            remaining = pending.get('remaining_calls') or []
+            if remaining:
+                suspended = self._process_turn_calls(remaining, pending.get('turn', 1), transcript, emit)
+                if suspended is not None:
+                    return suspended
 
-        # 3) 续跑后续轮次
-        next_turn = (pending.get('turn') or 1) + 1
-        return self._run_turns(next_turn, base_prompt, protocol, system_prompt, transcript, emit)
+            # 3) 续跑后续轮次
+            next_turn = (pending.get('turn') or 1) + 1
+            return self._run_turns(next_turn, base_prompt, protocol, system_prompt, transcript, emit)
+        except Exception as error:
+            # 审批恢复后的失败同样落盘，避免刷新后挂起的任务凭空消失
+            print(f"[Agent] 恢复运行失败: {error}")
+            self._save_failure(error)
+            emit({'event': 'error', 'message': '⚠ 模型调用失败：%s' % error,
+                  'session_id': session_id})
+            return None
 
     # ------------------------------------------------------------------
     # 循环主体

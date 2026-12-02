@@ -322,6 +322,26 @@ class SimChatCore:
                 self._session_locks[sid] = lock
         return lock if lock.acquire(blocking=False) else None
 
+    def _append_failure(self, sid, message, note):
+        """失败回合也落盘：用户消息 + 标记性错误回复，避免刷新后整轮对话消失。
+
+        重试/重新生成时磁盘里可能已有同一条用户消息，这里去重，避免重复追加。
+        """
+        try:
+            sess = self.store.get(sid) or {}
+            history = sess.get("messages") or []
+            last = history[-1] if history else None
+            already = (
+                isinstance(last, dict)
+                and last.get("role") == "user"
+                and (last.get("content") or "") == message
+            )
+            if not already:
+                self.store.append(sid, "user", message)
+            self.store.append(sid, "assistant", note)
+        except Exception:
+            pass
+
     def chat_stream(self, message, session_id=None, provider=None, model=None,
                     system=None, temperature=0.7, max_tokens=1024,
                     regenerate=False, top_p=None, repetition_penalty=None,
@@ -411,9 +431,11 @@ class SimChatCore:
                         except Exception:
                             pass
             except ProviderError as e:
+                self._append_failure(sid, message, "⚠ 模型调用失败：%s" % e)
                 yield {"event": "error", "message": str(e)}
                 return
             except Exception as e:
+                self._append_failure(sid, message, "⚠ 本体对话异常：%s" % e)
                 yield {"event": "error", "message": f"本体对话异常: {e}"}
                 return
 
@@ -422,11 +444,15 @@ class SimChatCore:
                 if partial:
                     self.store.append(sid, "user", message)
                     self.store.append(sid, "assistant", partial)
+                else:
+                    # 中止且没有产生任何内容：也保留用户消息与中止标记
+                    self._append_failure(sid, message, "⚠ 生成已中止（未产生内容）。")
                 yield {"event": "aborted", "content": partial, "session_id": sid}
                 return
 
             full = "".join(pieces).strip()
             if not full:
+                self._append_failure(sid, message, "⚠ 模型返回为空，请重试。")
                 yield {"event": "error", "message": "模型返回为空"}
                 return
 

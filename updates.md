@@ -1,5 +1,16 @@
 # 最近更新
 
+**2026-12-02** — 对话请求空闲超时、失败回合落盘与启动恢复加固
+
+- **前端请求空闲超时**：Chat / Agent 两条流式链路增加 `STREAM_IDLE_TIMEOUT_MS`（90 秒）空闲守卫——发请求后及每个 SSE 事件之间续期，长时间无数据即 `abort` 并显示「请求超时：90 秒未收到响应，已自动终止」，同时尽力调用 `/api/agent/abort` 通知服务端停下，避免界面永远停在"生成中"。
+- **流式收尾统一进 `finally`**：`setStreaming(false)`、清空 `streamAbort` / `runId`、移除 streaming 样式、token 重算等复位动作全部收进 `finally`；`approval_required` 不再裸 `return`，改为置挂起标记后 `break`，由 `finally` 统一收口，审批恢复逻辑不变。
+- **失败回合也落盘**：`core.chat_stream` 在 ProviderError / 本体异常 / 空回复 / 中止且无内容时，追加「用户消息 + ⚠ 错误回复」（重试时按末条消息去重）；`AgentLoop.run/resume` 在模型不可用与推理异常时同样写入错误回复并发出 `error` 事件，刷新后不再出现"用户消息凭空消失"。
+- **冷启动恢复区分错误类型**：`openSession` 返回 `ok` / `missing` / `error` / `busy`；只有 404 才清 `LAST_SESSION_KEY` 回欢迎页，网络或服务端抖动保留标记并记入 `pendingRestoreSid`，下次聚焦 / 可见性切换自动重试。
+- **草稿保护提前**：`restoreDraft()` 提前到初始化第一个 `await` 之前；新增 `pagehide` 保存与 `visibilitychange`（隐藏即保存、可见再同步会话），避免标签页被回收时丢失输入。
+- **新建会话先建后端空会话**：`startNewChat` 改为异步，先 `POST /api/sessions`（5 秒超时 + 竞态令牌），成功即持有 session_id；侧边栏过滤放行"当前会话"即使尚无消息，解决"新建了但侧边栏看不见"。
+- 验证：`node --check chat.js` PASS；`core.py` / `loop.py` 经 CPython `ast.parse` PASS；`git diff --check` 无空白错误。本机 Python 解释器在沙箱内无法启动（退出码 -1073741515），未执行运行时回归。
+- 文件：`.simchat/web/static/js/chat.js`、`.simchat/web/templates/index.html`、`.simchat/runtime/core.py`、`.simchat/runtime/agent/loop.py`
+
 **2026-11-25** — FORCE EJECT 紧急制动阀门
 
 - **新增 `runtime/eject.py`**：进程级紧急制动。触发后所有 Agent 运行立刻置 abort，ReAct 循环、聊天流、Orbiter 派发、自动化调度在下一个检查点退出；已登记的子进程（shell 进程树、MOD 沙箱、桌宠）立即终止；写类工具进日志，供事后判断哪些已执行、哪些半途。

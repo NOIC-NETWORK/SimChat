@@ -215,6 +215,9 @@
     agentPendingRunId: null, // 待审批的 run_id
     chatRunId: null,        // 当前 /api/chat 流对应的 run_id（用于停止）
     streamAbort: null,      // 当前流式请求的 AbortController（chat / agent 共用）
+    preparingNewChat: false, // 正在服务端预建空会话（发送按钮临时禁用）
+    newChatToken: 0,         // 预建会话竞态令牌：期间切换会话则丢弃结果
+    pendingRestoreSid: null, // 冷启动恢复失败（非 404）时保留待重试的会话 id
     activeAgentId: localStorage.getItem("simchat.active_agent_id") || null, // 当前激活的 AI 实例
 
     // 自动模型发现
@@ -414,6 +417,36 @@
     document.body.dataset.logo || "/static/sprites/logos/simChat-1.png";
 
   const LAST_SESSION_KEY = "simchat:last_session";
+  const DRAFT_KEY = "simchat:draft";
+  // 流式请求空闲超时：发请求后 / 两个 SSE 事件之间超过该时长没有任何数据即中止，
+  // 避免网络中断或模型假死时界面永远停在"生成中"。
+  const STREAM_IDLE_TIMEOUT_MS = 90000;
+
+  /* 空闲计时器：由调用方在 fetch 返回和每个 SSE 事件到达时调用 arm() 续期。 */
+  function createIdleGuard(controller, onTimeout) {
+    let timer = null;
+    let timedOut = false;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { controller.abort(); } catch (_) {}
+        if (onTimeout) onTimeout();
+      }, STREAM_IDLE_TIMEOUT_MS);
+    };
+    arm();
+    return {
+      arm,
+      dispose() {
+        if (timer) { clearTimeout(timer); timer = null; }
+      },
+      get timedOut() { return timedOut; },
+    };
+  }
+
+  function streamTimeoutMessage() {
+    return "请求超时：" + Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) + " 秒未收到响应，已自动终止。";
+  }
 
   function saveSessionId(sid) {
     try {
@@ -422,6 +455,32 @@
     } catch (_) {
       /* 无痕模式等情况下 localStorage 可能不可用，静默忽略 */
     }
+  }
+
+  /* 草稿落盘：浏览器休眠标签页后恢复/重新加载时，不丢失正在编辑的内容。 */
+  function saveDraft() {
+    try {
+      const text = el.input ? el.input.value : "";
+      if (text) localStorage.setItem(DRAFT_KEY, text);
+      else localStorage.removeItem(DRAFT_KEY);
+    } catch (_) {}
+  }
+
+  function clearDraft() {
+    try {
+      localStorage.removeItem(DRAFT_KEY);
+    } catch (_) {}
+  }
+
+  function restoreDraft() {
+    try {
+      const text = localStorage.getItem(DRAFT_KEY);
+      if (!text || !el.input) return;
+      el.input.value = text;
+      autoResize();
+      updateInputTokens();
+      updateSendState();
+    } catch (_) {}
   }
 
   function setSessionId(sid) {
@@ -697,7 +756,9 @@
       } catch (_) {
         /* 非 JSON 响应 */
       }
-      throw new Error(message);
+      const error = new Error(message);
+      error.status = resp.status;
+      throw error;
     }
     return resp.json();
   }
@@ -725,9 +786,10 @@
 
   function renderSessions(sessions) {
     el.sessionList.innerHTML = "";
-    // 过滤掉空会话（只有"+"按钮才能开新对话）；MOD 托管会话只在顶部卡片出现
+    // 过滤掉空会话（只有"+"按钮才能开新对话）；但当前打开的会话即使还没消息也要显示，
+    // 否则新建后服务端已建好会话、侧边栏却看不到。MOD 托管会话只在顶部卡片出现。
     const valid = (sessions || []).filter(
-      (s) => (s.message_count || 0) > 0 && !s.origin
+      (s) => !s.origin && ((s.message_count || 0) > 0 || s.id === state.sessionId)
     );
     if (!valid.length) {
       const empty = document.createElement("div");
@@ -847,11 +909,19 @@
 
   async function openSession(sid, options) {
     options = options || {};
-    if (state.streaming) return;
+    if (state.streaming) return "busy";
+    // 打开任意会话都作废正在进行的"新建会话"预建请求
+    state.newChatToken += 1;
+    if (state.preparingNewChat) {
+      // 切换会话后由本流程接管界面，解除预建请求的临时禁用
+      state.preparingNewChat = false;
+      updateSendState();
+    }
     try {
       const data = await api("/api/sessions/" + encodeURIComponent(sid));
       const session = data.session;
       setSessionId(session.id);
+      state.pendingRestoreSid = null;
       state.sessionSystem = session.system || "";
       state.stickToBottom = true;
       el.title.textContent = session.title || "新对话";
@@ -874,19 +944,29 @@
       await loadSessions();
       renderModCards();
       if (!state.locked) el.input.focus();
+      return "ok";
     } catch (err) {
       if (options.silent) {
-        // 启动时恢复的会话可能已被删除（或旧版本未落盘）：静默清理并回到新对话
-        saveSessionId(null);
-        startNewChat();
-        return;
+        // 只有会话确实不存在（404）才清空界面回欢迎页；
+        // 网络抖动 / 服务端临时错误时保留最后会话标记，交给下一次聚焦重试，
+        // 避免"重新聚焦就被重置成欢迎页"。
+        if (err && err.status === 404) {
+          saveSessionId(null);
+          state.pendingRestoreSid = null;
+          startNewChat();
+          return "missing";
+        }
+        return "error";
       }
       addMessage("assistant", "加载会话失败：" + err.message);
+      return "error";
     }
   }
 
-  function startNewChat() {
-    if (state.streaming) return;
+  async function startNewChat() {
+    if (state.streaming || state.preparingNewChat) return;
+    const token = ++state.newChatToken;
+    state.pendingRestoreSid = null;
     setSessionId(null);
     state.sessionSystem = "";
     state.stickToBottom = true;
@@ -907,7 +987,35 @@
 
     el.title.textContent = "新对话";
     enterMode("chat");
-    el.input.focus();
+
+    // 先在服务端建好空会话：侧边栏按"非空"过滤，若等首条消息才创建，
+    // 会出现"新建了但侧边栏看不见"。失败不阻塞，发送时仍会由后端补建。
+    state.preparingNewChat = true;
+    updateSendState();
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      let data;
+      try {
+        data = await api("/api/sessions", { method: "POST", signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (token !== state.newChatToken) return; // 期间用户已切换会话/再次新建
+      const sid = data && data.session && data.session.id;
+      if (sid) {
+        setSessionId(sid);
+        await loadSessions();
+      }
+    } catch (err) {
+      console.warn("[SimChat] 预建会话失败，将在首次发送时再创建:", err);
+    } finally {
+      if (token === state.newChatToken) {
+        state.preparingNewChat = false;
+        updateSendState();
+      }
+    }
+    if (!state.locked) el.input.focus();
   }
 
   // ---------------- 服务商检测与配置 ----------------
@@ -1984,6 +2092,7 @@
   function updateSendState() {
     el.send.disabled =
       state.streaming ||
+      state.preparingNewChat ||
       state.locked ||
       !workspaceReady() ||
       (!el.input.value.trim() && state.attachments.length === 0);
@@ -2250,6 +2359,8 @@
     let errorCode = "";
     let reader = null;
     let runId = null;
+    let idleGuard = null;
+    let approvalPending = false;
 
     // 如果有之前待审批的 run_id，先把它清除
     if (options.resumeRunId) {
@@ -2274,6 +2385,9 @@
     try {
       const controller = new AbortController();
       state.streamAbort = controller;
+      idleGuard = createIdleGuard(controller, () => {
+        errorMessage = streamTimeoutMessage();
+      });
       const resp = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2282,6 +2396,7 @@
           : payload),
         signal: controller.signal,
       });
+      idleGuard.arm();
 
       if (!resp.ok || !resp.body) {
         let message = "Agent 请求失败（HTTP " + resp.status + "）";
@@ -2298,6 +2413,7 @@
       reader = resp.body.getReader();
 
       for await (const event of parseSSE(reader)) {
+        idleGuard.arm();
         if (!event || !event.event) continue;
 
         if (event.event === "run_started") {
@@ -2350,13 +2466,13 @@
           );
           card.dataset.callId = event.call_id;
           cardsContainer.appendChild(card);
-          // 中止流：这里需要中断当前 SSE 等待
+          // 中止当前 SSE 等待，但不在循环里裸 return：统一交给 finally 收口，
+          // 等用户审批后 handleApproval 会重新调用 runAgent(resume)。
+          approvalPending = true;
           if (reader) { try { await reader.cancel(); } catch (_) {} }
           reader = null;
-          state.streamAbort = null;
           scrollToBottom();
-          // 提前 return，等用户审批后 handleApproval 会重新调用 runAgent(resume)
-          return;
+          break;
         } else if (event.event === "final") {
           finalText = event.content || "";
           raw.text = finalText;
@@ -2417,21 +2533,38 @@
         }
       }
     } catch (err) {
-      if (err.name === "AbortError") {
+      if (idleGuard && idleGuard.timedOut) {
+        // 空闲超时：明确报错，并尽力通知服务端中止这一轮
+        errorMessage = errorMessage || streamTimeoutMessage();
+        cardsContainer.appendChild(createErrorCard(errorMessage));
+        if (runId) {
+          try {
+            await fetch("/api/agent/abort", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ run_id: runId }),
+            });
+          } catch (_) {}
+        }
+      } else if (err.name === "AbortError") {
         // 用户点了停止：不追加错误卡，已生成的卡片保留
       } else {
         errorMessage = err.message || String(err);
         cardsContainer.appendChild(createErrorCard(errorMessage));
       }
       if (reader) { try { await reader.cancel(); } catch (_) {} }
+    } finally {
+      if (idleGuard) idleGuard.dispose();
+      state.streamAbort = null;
+      // 收尾统一放 finally：审批挂起、正常结束、异常退出都要复位流式状态
+      contentEl.classList.remove("streaming");
+      state.agentRunId = null;
+      setStreaming(false);
+      recalcSessionTokens();
     }
 
-    state.streamAbort = null;
-    // 收尾
-    contentEl.classList.remove("streaming");
-    state.agentRunId = null;
-    setStreaming(false);
-    recalcSessionTokens();
+    // 审批挂起：状态已复位，等 handleApproval 触发 resume 后再继续
+    if (approvalPending) return;
 
     // Agent 模式 token 结算：记录每日用量
     try {
@@ -2513,6 +2646,7 @@
 
     let accumulated = "";
     let errorMessage = "";
+    let idleGuard = null;
 
     const payload = {
       message: text,
@@ -2527,12 +2661,16 @@
     try {
       const controller = new AbortController();
       state.streamAbort = controller;
+      idleGuard = createIdleGuard(controller, () => {
+        errorMessage = streamTimeoutMessage();
+      });
       const resp = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
+      idleGuard.arm();
 
       if (!resp.ok || !resp.body) {
         let message = "对话请求失败（HTTP " + resp.status + "）";
@@ -2558,6 +2696,7 @@
       const reader = resp.body.getReader();
 
       for await (const event of parseSSE(reader)) {
+        idleGuard.arm();
         if (!event || !event.event) continue;
 
         if (event.event === "chat_started") {
@@ -2590,7 +2729,23 @@
         }
       }
     } catch (err) {
-      if (err.name === "AbortError") {
+      if (idleGuard && idleGuard.timedOut) {
+        // 空闲超时：明确提示，并尽力通知服务端中止这一轮
+        errorMessage = errorMessage || streamTimeoutMessage();
+        if (!accumulated) {
+          contentEl.innerHTML = '<p class="error-text">' + escapeHtml(errorMessage) + "</p>";
+        }
+        const rid = state.chatRunId;
+        if (rid) {
+          try {
+            await fetch("/api/agent/abort", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ run_id: rid }),
+            });
+          } catch (_) {}
+        }
+      } else if (err.name === "AbortError") {
         // 用户点了停止：保留已生成内容，不显示错误
       } else if (!errorMessage) {
         errorMessage = err.message || String(err);
@@ -2598,16 +2753,16 @@
           contentEl.innerHTML = '<p class="error-text">' + escapeHtml(errorMessage) + "</p>";
         }
       }
+    } finally {
+      if (idleGuard) idleGuard.dispose();
+      state.streamAbort = null;
+      state.chatRunId = null;
+      // 收尾统一放 finally：正常结束、超时、用户停止都要复位流式状态
+      row._body.classList.remove("streaming");
+      row._actions.classList.remove("hidden");
+      setStreaming(false);
+      recalcSessionTokens();
     }
-
-    state.streamAbort = null;
-    state.chatRunId = null;
-
-    // 收尾
-    row._body.classList.remove("streaming");
-    row._actions.classList.remove("hidden");
-    setStreaming(false);
-    recalcSessionTokens();
 
     // Chat 模式 token 结算：从对话历史估算输入、从最终答复估算输出
     try {
@@ -2626,7 +2781,7 @@
 
   async function sendMessage(text, options) {
     options = options || {};
-    if (state.streaming) return;
+    if (state.streaming || state.preparingNewChat) return;
     if (state.locked) {
       showSetup();
       return;
@@ -4762,12 +4917,13 @@
   el.composer.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = el.input.value.trim();
-    if (!text || state.streaming || state.locked) return;
+    if (!text || state.streaming || state.preparingNewChat || state.locked) return;
     if (!workspaceReady()) {
       openWorkspacePicker();
       return;
     }
     el.input.value = "";
+    clearDraft();
     autoResize();
     updateInputTokens();
     updateSendState();
@@ -4775,11 +4931,14 @@
   });
 
   el.stop?.addEventListener("click", stopGeneration);
+  // 页面进入后台 / 被 bfcache 回收前保存草稿（尽早注册，不等 init 的异步加载）
+  window.addEventListener("pagehide", saveDraft);
 
   el.input.addEventListener("input", () => {
     autoResize();
     updateInputTokens();
     updateSendState();
+    saveDraft();
   });
 
   // 发送键：行为由 settings.send_with_enter 决定
@@ -4802,6 +4961,7 @@
       autoResize();
       updateInputTokens();
       updateSendState();
+      saveDraft();
       el.input.focus();
     });
   });
@@ -4989,49 +5149,66 @@
   updateQuotaUI(); // 每日用量进度条 + 超限横幅初始化
 
   (async function init() {
+    // 首帧先恢复草稿：避免下面的 await 期间用户输入被覆盖，也避免页面被回收时丢失
+    restoreDraft();
     await Promise.all([loadSessions(), loadModCards(), loadProviders(), loadSettings(), loadProfile(), loadWorkspace()]);
     // 永远不自动进 console——用户点齿轮 → 进 setup，点"高级" → 进 console，返回 → 退出。
     // localStorage["simchat.advanced"] 历史残留，清掉避免每次刷新卡壳。
     try { localStorage.removeItem("simchat.advanced"); } catch (_) {}
 
     // 外部入口可用 ?session=<id> 直达指定会话（桌宠卡片等）；
-    // 无参数时不再恢复上次会话，统一停在「新对话」欢迎页。
+    // 否则恢复上次打开的会话——刷新、最小化后被浏览器回收再恢复时，
+    // 不会退化成「初始化欢迎页」，也避免已输入内容与上下文一起丢失。
     const deepLinkSid = (new URLSearchParams(location.search).get("session") || "").trim();
-    if (deepLinkSid && /^[A-Za-z0-9_-]+$/.test(deepLinkSid)) {
+    let restoreSid = deepLinkSid && /^[A-Za-z0-9_-]+$/.test(deepLinkSid) ? deepLinkSid : "";
+    if (!restoreSid) {
       try {
-        const resp = await fetch("/api/sessions/" + encodeURIComponent(deepLinkSid));
-        if (resp.ok) {
-          await openSession(deepLinkSid, { silent: true });
-          // 直达成功后清掉参数，避免地址栏与当前会话不一致
-          if (state.sessionId === deepLinkSid) {
-            try { history.replaceState(null, "", location.pathname); } catch (_) {}
-          }
-        }
-      } catch (_) {
-        /* 网络异常时按无参数处理 */
+        const savedSid = (localStorage.getItem(LAST_SESSION_KEY) || "").trim();
+        if (savedSid && /^[A-Za-z0-9_-]+$/.test(savedSid)) restoreSid = savedSid;
+      } catch (_) {}
+    }
+    if (restoreSid) {
+      const status = await openSession(restoreSid, { silent: true });
+      if (status === "error" && state.sessionId !== restoreSid) {
+        // 临时错误（网络 / 服务端抖动）：保留 LAST_SESSION_KEY，等下次聚焦再试
+        state.pendingRestoreSid = restoreSid;
+        showWelcome(true);
+      } else if (deepLinkSid && state.sessionId === deepLinkSid) {
+        // 直达成功后清掉参数，避免地址栏与当前会话不一致
+        try { history.replaceState(null, "", location.pathname); } catch (_) {}
       }
     }
-    // 启动空态：清掉上次会话 id 与残留标题，确保停在欢迎页
+    // 启动空态：只有确认没有待重试会话时才清掉最后会话标记，确保停在欢迎页
     if (!state.sessionId) {
-      setSessionId(null);
       state.sessionSystem = "";
       el.title.textContent = "新对话";
       showWelcome(true);
+      if (!state.pendingRestoreSid) setSessionId(null);
     }
 
     // 与桌宠端共用同一会话文件：切回页面时静默重读，看到另一端刚写入的消息
     let lastSyncAt = 0;
     const syncActiveSession = async () => {
-      if (state.streaming || !state.sessionId) return;
+      if (state.streaming) return;
       const now = Date.now();
       if (now - lastSyncAt < 1500) return;
       lastSyncAt = now;
+      // 冷启动恢复曾遇到临时错误：聚焦/可见时重试，成功后清掉待恢复标记
+      if (!state.sessionId) {
+        if (!state.pendingRestoreSid) return;
+        const status = await openSession(state.pendingRestoreSid, { silent: true });
+        if (status === "ok" || status === "missing") state.pendingRestoreSid = null;
+        return;
+      }
       await openSession(state.sessionId, { silent: true });
     };
     window.addEventListener("focus", syncActiveSession);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) syncActiveSession();
+      // 隐藏时先保存草稿（浏览器可能直接回收标签页），可见时再同步会话
+      if (document.hidden) saveDraft();
+      else syncActiveSession();
     });
+    // 页面进入后台 / 被 bfcache 回收前保存草稿：已在事件绑定区注册
     // Minecraft 风格随机 splash（subtitle.txt 已随静态资源发布）
     try {
       const resp = await fetch("/static/subtitle.txt", { cache: "no-cache" });
